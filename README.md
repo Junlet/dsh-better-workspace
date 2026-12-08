@@ -14,6 +14,15 @@
 └─ docs/       ← 同级工作区
 ```
 
+## 本地增强（Junlet fork）
+
+> 本仓库是原作者的 fork；以下改动都在 `local-enhancements` 分支，原作者的功能与许可保持不变。
+
+- **目录只显示主对话**：开启 `dsh.session-map.directoryBranches.mainOnly` 后，左侧目录只列每棵会话树的主对话，分支会话默认全部隐藏；置顶会话和搜索时仍会显示。
+- **三种分支判定通道**：兼容新版 `parentSessionId`（旧版 `parentId` 也读），读取 `~/.dsh/session-map/forks.json` 的 fork 账本镜像，以及 `/plugin-session-lineage/state` 的 `isSeeded`，用来决定哪些会话算「分支」。
+- **主对话例外**：被设为 `mains` 的分支会常驻目录；图谱里右键分支可选择「设为主对话」，取消主对话不会再自动归档。
+- **升级提示**：这个过滤补丁在本地 `src/client.js` 里。原作者插件升级会覆盖它，建议直接安装本 fork 的 `local-enhancements` 分支。
+
 ## 功能与效果
 
 <table>
