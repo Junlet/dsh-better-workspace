@@ -41,6 +41,96 @@ window.__ModuleLoader__.load({
     const cls = (...xs) => xs.filter(Boolean).join(' ')
     const messageOf = (reason) => (reason instanceof Error ? reason.message : String(reason))
 
+    /* ------------------- session-map branch visibility ------------------ */
+    // The Session map plugin owns the preference and writes it to localStorage;
+    // this sidebar only reads it. Keeping the key/event names in sync is the
+    // whole contract, so neither plugin needs to depend on the other's code.
+    const SESSION_MAP_DIRECTORY_KEY = 'dsh.session-map.directoryBranches'
+    const SESSION_MAP_DIRECTORY_EVENT = 'dsh-session-map:directory-prefs'
+
+    // The Session map also mirrors child -> parent fork edges. A current
+    // Harness keeps no source id for a fork (not in the header, not in the
+    // summary), so summary.parentSessionId stays empty for BTW branches; the
+    // mirror is what lets the directory hide those branches at all.
+    const SESSION_MAP_FORK_KEY = 'dsh.session-map.forkParents'
+    const SESSION_MAP_FORK_EVENT = 'dsh-session-map:fork-parents'
+
+    /**
+     * Read the map's browser-local fork mirror.
+     * @returns {Record<string, string>} child Session id -> parent Session id.
+     */
+    const readSessionMapForkParents = () => {
+      const out = {}
+      try {
+        if (typeof localStorage === 'undefined') return out
+        const raw = localStorage.getItem(SESSION_MAP_FORK_KEY)
+        if (!raw) return out
+        const parsed = JSON.parse(raw)
+        if (!parsed || typeof parsed !== 'object') return out
+        for (const child of Object.keys(parsed)) {
+          const parent = parsed[child]
+          if (typeof parent === 'string' && parent !== '' && parent !== child) out[child] = parent
+        }
+        return out
+      } catch {
+        return out
+      }
+    }
+
+    /** Fork edges last read from the Session map's Host ledger route (fallback channel). */
+    let sessionMapRemoteForks = {}
+
+    /**
+     * Sessions the Host marks as seeded (fork children), read from the Session
+     * map's lineage route. A seeded Session copied a prefix from another one,
+     * so it is a branch even when no fork edge was ever recorded.
+     */
+    let sessionMapSeededSessions = new Set()
+
+    /**
+     * Read the map's directory preference. A missing or malformed value keeps
+     * the shipped default (only main conversations), because that is what the
+     * map itself falls back to.
+     * @returns {{ mainOnly: boolean, mains: string[] }}
+     */
+    const readSessionMapDirectoryPrefs = () => {
+      const fallback = { mainOnly: true, mains: [] }
+      try {
+        if (typeof localStorage === 'undefined') return fallback
+        const raw = localStorage.getItem(SESSION_MAP_DIRECTORY_KEY)
+        if (!raw) return fallback
+        const parsed = JSON.parse(raw)
+        const mains = parsed && Array.isArray(parsed.mains)
+          ? parsed.mains.filter(id => typeof id === 'string' && id !== '')
+          : []
+        return { mainOnly: !parsed || parsed.mainOnly !== false, mains }
+      } catch {
+        return fallback
+      }
+    }
+
+    /**
+     * Pure view filter: when the map asks for "main conversations only", hide
+     * every row that descended from another Session unless the reader promoted
+     * it to a main conversation, pinned it, or is searching. Roots, subagents
+     * and blank placeholders keep the sidebar's existing behaviour. The open
+     * Session is deliberately NOT exempt: a branch stays hidden in the
+     * directory until it is promoted, matching "分支对话在目录里全隐藏".
+     * @param {Array} rows - session rows carrying parentId/origin.
+     * @param {boolean} searching - search always shows the full catalogue.
+     * @returns {Array} the visible rows.
+     */
+    const filterSessionMapBranches = (rows, searching) => {
+      if (!rows || rows.length === 0 || searching) return rows || []
+      const prefs = readSessionMapDirectoryPrefs()
+      if (!prefs.mainOnly) return rows
+      const mains = new Set(prefs.mains)
+      const forkParents = { ...readSessionMapForkParents(), ...sessionMapRemoteForks }
+      return rows.filter(row => row.blank || row.pinned
+        || (!row.parentId && !forkParents[row.id] && !sessionMapSeededSessions.has(row.id))
+        || row.origin === 'subagent' || mains.has(row.id))
+    }
+
     const basename = (p) => {
       if (!p) return ''
       const s = String(p).replace(/[\\/]+$/, '')
@@ -418,9 +508,10 @@ window.__ModuleLoader__.load({
      * never disappear; a search always shows the full list.
      */
     const filterSessionsByAge = (rows, days, currentId, searching) => {
-      if (!rows || rows.length === 0 || searching || !(days > 0)) return rows || []
+      const visible = filterSessionMapBranches(rows, searching)
+      if (visible.length === 0 || searching || !(days > 0)) return visible
       const cutoff = Date.now() - days * 86400000
-      return rows.filter((row) => row.blank || row.id === currentId || row.pinned
+      return visible.filter((row) => row.blank || row.id === currentId || row.pinned
         || row.running || row.pending || row.completed || row.subagents > 0
         || !(row.updatedAt > 0) || row.updatedAt >= cutoff)
     }
@@ -615,7 +706,7 @@ window.__ModuleLoader__.load({
      * Running subagent descendants per session (light lineage walk over
      * parent links) — a parent row keeps its "ongoing" ring while a spawned
      * subagent is still working. The client SessionSummary exposes the
-     * parent as parentId.
+     * parent as parentSessionId (older hosts used parentId, so both are read).
      *
      * Only origin === 'subagent' rows are children here. An ordinary Fork
      * also records parentId (it is a fork of, not a subagent of, its parent),
@@ -627,7 +718,7 @@ window.__ModuleLoader__.load({
       const children = new Map()
       for (const id of Object.keys(byId || {})) {
         const summary = byId[id]
-        const parentId = summary && summary.parentId
+        const parentId = summary && (summary.parentSessionId ?? summary.parentId)
         if (!summary || !parentId || summary.origin !== 'subagent') continue
         let list = children.get(parentId)
         if (!list) { list = []; children.set(parentId, list) }
@@ -4355,6 +4446,75 @@ window.__ModuleLoader__.load({
         return () => observer.disconnect()
       }, [])
 
+      // The Session map writes its directory preference outside this plugin;
+      // bump once per change so the pure row filter above runs again without
+      // waiting for an unrelated store update.
+      const [, bumpSessionMapDirectory] = React.useState(0)
+      React.useEffect(() => {
+        let alive = true
+        const onChange = () => bumpSessionMapDirectory(n => n + 1)
+        // Fallback channel: the Host ledger route answers the exact fork edges
+        // even when this page never opened the map (no browser mirror yet).
+        const reloadForks = () => {
+          try {
+            fetch(new URL('/plugin-session-forks/state', document.baseURI), {
+              headers: { accept: 'application/json' },
+            })
+              .then(response => (response.ok ? response.json() : null))
+              .then(body => {
+                if (!alive || !body) return
+                const forks = Array.isArray(body.forks) ? body.forks : []
+                const next = {}
+                for (const fork of forks) {
+                  if (!fork || typeof fork.childId !== 'string' || typeof fork.parentId !== 'string') continue
+                  if (fork.parentId === '' || fork.parentId === fork.childId) continue
+                  next[fork.childId] = fork.parentId
+                }
+                const before = JSON.stringify(sessionMapRemoteForks)
+                sessionMapRemoteForks = next
+                if (before !== JSON.stringify(next)) bumpSessionMapDirectory(n => n + 1)
+              })
+              .catch(() => {})
+          } catch {
+            // No fetch/base URI: the mirror channel still works.
+          }
+        }
+        // Seeded Sessions are fork children whose parent edge was never
+        // recorded (older Harness builds, host-internal forks); the lineage
+        // route names them directly, so no prefix inference is needed here.
+        const reloadLineage = () => {
+          fetch(new URL('/plugin-session-lineage/state', document.baseURI), {
+            headers: { accept: 'application/json' },
+          })
+            .then(response => (response.ok ? response.json() : null))
+            .then(body => {
+              if (!alive || !body || !Array.isArray(body.sessions)) return
+              const next = new Set()
+              for (const session of body.sessions) {
+                if (!session || typeof session.id !== 'string') continue
+                if (session.isSeeded === true) next.add(session.id)
+              }
+              const before = sessionMapSeededSessions
+              sessionMapSeededSessions = next
+              let changed = before.size !== next.size
+              if (!changed) for (const id of next) if (!before.has(id)) { changed = true; break }
+              if (changed) bumpSessionMapDirectory(n => n + 1)
+            })
+            .catch(() => {})
+        }
+        window.addEventListener(SESSION_MAP_DIRECTORY_EVENT, onChange)
+        window.addEventListener(SESSION_MAP_FORK_EVENT, onChange)
+        window.addEventListener('storage', onChange)
+        reloadForks()
+        reloadLineage()
+        return () => {
+          alive = false
+          window.removeEventListener(SESSION_MAP_DIRECTORY_EVENT, onChange)
+          window.removeEventListener(SESSION_MAP_FORK_EVENT, onChange)
+          window.removeEventListener('storage', onChange)
+        }
+      }, [])
+
       const [query, setQuery] = React.useState('')
       const [searchOpen, setSearchOpen] = React.useState(false)
       const [flowBusy, setFlowBusy] = React.useState(false) // createWorkspace in flight after a pick
@@ -4573,6 +4733,8 @@ window.__ModuleLoader__.load({
           const st = statusOf(id)
           ungrouped.push({
             id,
+            parentId: summary.parentSessionId ?? summary.parentId,
+            origin: summary.origin,
             title: rowTitleOf(id, summary, prefsMap.graftTitlePrefix !== false),
             leaf: rowTitleOf(id, summary, prefsMap.graftTitlePrefix !== false),
             blank: !!summary.blank,
@@ -4651,6 +4813,8 @@ window.__ModuleLoader__.load({
           const st = statusOf(id)
           rows.push({
             id,
+            parentId: summary.parentSessionId ?? summary.parentId,
+            origin: summary.origin,
             title: rowTitleOf(id, summary, prefsMap.graftTitlePrefix !== false),
             leaf: rowTitleOf(id, summary, prefsMap.graftTitlePrefix !== false),
             blank: !!summary.blank,
